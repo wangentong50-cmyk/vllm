@@ -4,6 +4,7 @@
 from collections.abc import Sequence
 
 import pytest
+from pydantic import ValidationError
 from openai.types.chat.chat_completion import ChatCompletion as OpenAIChatCompletion
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 
@@ -24,6 +25,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.engine.protocol import PromptTokenUsageInfo, UsageInfo
+from vllm.exceptions import VLLMValidationError
 from vllm.parser.abstract_parser import DelegatingParser
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -225,3 +227,84 @@ def test_chat_completion_stream_response_keeps_non_empty_tool_calls_payload():
 
     assert len(delta["tool_calls"]) == 1
     assert delta["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [{"type": "function"}],
+        [{"type": "function", "function": {}}],
+        [{"type": "function", "function": "get_weather"}],
+        ["get_weather"],
+        [None],
+        "get_weather",
+        {"type": "function", "function": {"name": "get_weather"}},
+    ],
+)
+def test_named_tool_choice_with_malformed_tools_is_validation_error(tools):
+    """Malformed `tools` must be a 400 validation error, not a 500.
+
+    Regression test: `check_tool_usage` runs before field validation and
+    used to index `tool["function"]["name"]` directly, so a malformed
+    entry raised KeyError/TypeError and escaped request validation.
+    """
+    with pytest.raises((ValidationError, VLLMValidationError)):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "test"}],
+                "tools": tools,
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "get_weather"},
+                },
+            }
+        )
+
+
+def test_named_tool_choice_malformed_sibling_still_rejected():
+    """A matching valid tool must not let a malformed sibling through."""
+    with pytest.raises((ValidationError, VLLMValidationError)):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "test"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                    {"type": "function"},
+                ],
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "get_weather"},
+                },
+            }
+        )
+
+
+def test_named_tool_choice_unknown_name_keeps_existing_error():
+    with pytest.raises(VLLMValidationError, match="does not match any"):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "test"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "unknown_tool"},
+                },
+            }
+        )

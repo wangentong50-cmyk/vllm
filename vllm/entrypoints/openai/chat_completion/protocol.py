@@ -1046,7 +1046,26 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
-        if any(tool["function"]["name"] == function_name for tool in tools):
+        # `tools` has not been field-validated yet (mode="before"), so
+        # malformed entries must not be indexed directly: a KeyError or
+        # TypeError here would escape as an HTTP 500 instead of letting
+        # field validation reject the request with a 400. Only collect
+        # names from well-formed entries; anything else simply does not
+        # match and is reported by the validation error below (or by
+        # field validation when another entry does match).
+        def _tool_function_name(tool):
+            function = (
+                tool.get("function")
+                if isinstance(tool, dict)
+                else getattr(tool, "function", None)
+            )
+            if isinstance(function, dict):
+                return function.get("name")
+            return getattr(function, "name", None)
+
+        if isinstance(tools, (list, tuple)) and any(
+            _tool_function_name(tool) == function_name for tool in tools
+        ):
             return data
         raise VLLMValidationError(
             f"The tool `{function_name}` specified in `tool_choice` does not"
